@@ -65,7 +65,7 @@ RUN cp /firecracker .
 FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS cloud-hypervisor-builder
 RUN apk update && apk add --no-cache curl tar
 RUN ARCH=$(uname -m) && \
-    VERSION="v50.0" && \
+    VERSION="v54.0" && \
     RELEASE_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases" && \
     if [ "${ARCH}" = "x86_64" ]; then BIN=cloud-hypervisor-static; fi && \
     if [ "${ARCH}" = "aarch64" ]; then BIN=cloud-hypervisor-static-aarch64; fi && \
@@ -95,6 +95,49 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /artifacts
 RUN cp /hluk .
 
+FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS hvi-builder
+RUN apk update && apk add --no-cache curl tar
+# The version and the sha256 of each tarball describe one release, so a bump
+# changes all three together.
+ARG HVI_VERSION=0.1.0-rc.5
+ARG HVI_SHA256_X86_64=23437f5649c064d2178c42a0dadfd65086f2aed221b75eb5a7fb583f6b6cdaa7
+ARG HVI_SHA256_AARCH64=5a949f208aaf8df1006c8c61148c464eb8561ae1c1881e1ec16d6aedf5f82792
+RUN ARCH=$(uname -m) && \
+    RELEASE_URL="https://github.com/brig-sh/hvi-vmm/releases" && \
+    ASSET="hvi-${HVI_VERSION}-${ARCH}-unknown-linux-musl.tar.gz" && \
+    if [ "${ARCH}" = "x86_64" ]; then SHA256="${HVI_SHA256_X86_64}"; fi && \
+    if [ "${ARCH}" = "aarch64" ]; then SHA256="${HVI_SHA256_AARCH64}"; fi && \
+    curl -fL -o "${ASSET}" "${RELEASE_URL}/download/v${HVI_VERSION}/${ASSET}" && \
+    echo "${SHA256}  ${ASSET}" | sha256sum -c - && \
+    tar xzf "${ASSET}" hvi && \
+    test -x hvi
+WORKDIR /artifacts
+RUN cp /hvi .
+
+# The kernel and the initrd that boot an unmodified container image
+# (com.urunc.unikernel.bootKernel and bootInitrd). The initrd's exec agent has
+# to match the urunc built above, so the two move together. Each digest names
+# the artifact of one architecture.
+FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS guest-builder
+RUN apk update && apk add --no-cache curl tar
+ARG ORAS_VERSION=1.3.4
+ARG GUEST_ASSETS_REPO=ghcr.io/brig-sh/boot-assets
+ARG GUEST_ASSETS_DIGEST_X86_64=sha256:d53d28a1c6c601a7ff82e98a1a89136eae7ffda6d91ec617722d1dadde86a824
+ARG GUEST_ASSETS_DIGEST_AARCH64=sha256:e45840cf582adc0236807a0025c34565e4cdb1a4641fa6653c432c089d6fef82
+RUN ARCH=$(uname -m) && \
+    if [ "${ARCH}" = "x86_64" ]; then GOARCH=amd64; DIGEST="${GUEST_ASSETS_DIGEST_X86_64}"; KERNEL=bzImage; fi && \
+    if [ "${ARCH}" = "aarch64" ]; then GOARCH=arm64; DIGEST="${GUEST_ASSETS_DIGEST_AARCH64}"; KERNEL=Image; fi && \
+    RELEASE_URL="https://github.com/oras-project/oras/releases" && \
+    ASSET="oras_${ORAS_VERSION}_linux_${GOARCH}.tar.gz" && \
+    curl -fL -o "${ASSET}" "${RELEASE_URL}/download/v${ORAS_VERSION}/${ASSET}" && \
+    curl -fL -o checksums.txt "${RELEASE_URL}/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_checksums.txt" && \
+    grep " ${ASSET}\$" checksums.txt | sha256sum -c - && \
+    tar xzf "${ASSET}" oras && \
+    mkdir -p /artifacts/guest && \
+    cd /artifacts/guest && \
+    /oras pull "${GUEST_ASSETS_REPO}@${DIGEST}" && \
+    test -s "${KERNEL}" && test -s container-initrd
+
 FROM quay.io/kata-containers/kata-deploy:3.15.0@sha256:fbab8bdbe910b52cf9396261f887f894cd3e71f86abe68ec11595ab7628b4a10 AS qemu-builder
 WORKDIR /artifacts
 RUN ARCH=$(uname -m) && \
@@ -110,6 +153,8 @@ COPY --from=qemu-builder /opt/kata-artifacts/opt/kata/libexec/virtiofsd /urunc-a
 COPY --from=firecracker-builder /artifacts /urunc-artifacts/hypervisors
 COPY --from=cloud-hypervisor-builder /artifacts /urunc-artifacts/hypervisors
 COPY --from=hluk-builder /artifacts /urunc-artifacts/hypervisors
+COPY --from=hvi-builder /artifacts /urunc-artifacts/hypervisors
+COPY --from=guest-builder /artifacts/guest /urunc-artifacts/share/guest
 COPY --from=urunc-builder /artifacts/dist /urunc-artifacts
 
 RUN apk update && \
